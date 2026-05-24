@@ -1,0 +1,11 @@
+{
+    "default_generation": 1,
+    "available_generations": [1],
+    "default_columns": ["pokedex_number", "type1", "type2", "evolution_stage"],
+    "optional_columns": ["weight_kg", "height_m", "color", "habitat", "fully_evolved"],
+
+    "premade_modes": {
+        "com": ["fully_evolved", "color", "habitat"],
+        "net": ["habitat", "color", "height_m", "weight_kg"]
+    }
+}

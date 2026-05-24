@@ -1,197 +1,175 @@
 import pandas as pd
 import numpy as np
-import argparse
-import inquirer
-import os, time
 
-def _init_argparse():
-    parser = argparse.ArgumentParser(
-        usage="%(prog)s [OPTION] [FILE]...",
-        description="Enter game options"
-    )
-    parser.add_argument('--gen', '-g', dest='gen', type=int,
-                        help='Choose the generation of pokemons', default=1)
-    parser.add_argument('--net', '-n', dest='net', action='store_true',
-                        help='Choose columns for the game')
-    parser.add_argument('--testing', dest='testing', action='store_true',
-                        help='Answer is shown before the game starts, do it for testing and debugging purposes!')
-    parser.add_argument('--v2', dest='updated_version', action='store_true',
-                        help='Work with updated version that shows yellow color when type is correct but in wrong column')
-    args = parser.parse_args()
-    print(f'Running args:{args}')
-    return args
+# Use IntEnum for better readability of generation selection
+from enum import IntEnum
 
-def _levenshtein_distance(s1, s2):
-    if len(s1) < len(s2):
-        s1, s2 = s2, s1
-    
-    prev_row = range(len(s2) + 1)
-    current_row = [0] * (len(s2) + 1)
-    
-    for i in range(len(s1)):
-        current_row[0] = i + 1
-        for j in range(len(s2)):
-            add = prev_row[j + 1] + 1
-            delete = current_row[j] + 1
-            change = prev_row[j]
-            if s1[i] != s2[j]:
-                change += 1
-            current_row[j + 1] = min(add, delete, change)
-        prev_row = current_row[:]
-        
-    return prev_row[-1]
+class Generation(IntEnum):
+    """
+    Enum representing the different generations of Pokemon.
+    """
+    KANTO = 1
+    """
+    # Future generations can be added here when ready.
+    JOHTO = 2
+    HOENN = 3
+    SINNOH = 4
+    UNOVA = 5
+    KALOS = 6
+    ALOLA = 7
+    GALAR = 8
+    PALDEA = 9
+    """
 
-def find_closest_string(target, string_list):
-    closest = string_list[0]
-    min_distance = _levenshtein_distance(target, closest)
-    
-    for string in string_list[1:]:
-        distance = _levenshtein_distance(target, string)
-        if distance < min_distance:
-            min_distance = distance
-            closest = string
-            
-    return closest
-
+DIRECTIONAL_COLS = [
+    "height_m",
+    "weight_kg",
+    "pokedex_number",
+]
+TYPE_COLS = [
+    "type1",
+    "type2",
+]
 
 class Game:
-    def __init__(self, dex, gen, net: bool = False, random_state: int = None, updated_version: bool = False):
+    """
+    Class representing the game logic and state.
+    """
+    def __init__(self, dex, random_state: int = None):
+        """
+        Initialize the game with a given Pokédex and an optional random state for reproducibility.
+
+        Parameters:
+        -----------
+        dex : Pokedex
+            An instance of the Pokedex class containing the Pokémon data.
+        random_state : int (optional)
+            An integer seed for the random number generator to ensure reproducibility.
+        """
         self.dex = dex
-        self.gen = gen
-        self.net = net
 
-        # select a random pokemon from the dex
-        self.pokemon = self.dex.sample(1).iloc[0]
-        
-        # game related settings
+        # Set random state for reproducibility if provided, otherwise use a random seed
+        if random_state is not None:
+            try:
+                self.random_state = np.random.RandomState(int(random_state))
+            except ValueError:
+                raise ValueError(f"Invalid random_state value: {random_state}. Must be an integer.")
+        else:
+            self.random_state = np.random.RandomState() # no seed
+
+        # 1. Pick a random target Pokemon from the dex
+        self.target = self.dex.pick_random_pokemon(self.random_state)
+
+        # 2. Setup game state variables
+        self.attempts = []
         self.end = False
-        self.tries = 0
-    
-    def _completer(self, text, state):
-        teams = self.dex['name'].values
-        candidates = [team for team in teams if team.startswith(text.lower())]
-        if candidates:
-            return candidates[state % len(candidates)]
-        
-    def game_ending(self):
-        if game.end:
-            for _ in range(3):  # Loop the animation 3 times
-                print("🎉 " * 10)
-                time.sleep(0.3)
-                print("✨ " * 10)
-                time.sleep(0.3)
-            print("🎉🎉🎉 CONGRATULATIONS! 🎉🎉🎉\nYou won!")
+        self.columns = []
+        for col in self.dex.columns:
+            # Check if value is not NaN for target pokemon
+            if pd.notna(self.target[col]):
+                self.columns.append(col)
 
+    def guess(self, guessed_name: str) -> dict:
+        """
+        Process a player's guess and return feedback.
 
-    def guess(self, name) -> bool:
-        name = name.lower() #Convert the name to lower case
-        
-        guessed_pokemon = self.dex[self.dex["name"] == name].iloc[0]
+        Parameters:
+        -----------
+        guessed_name : str
+            The name of the Pokémon guessed by the player.
+
+        Returns:
+        --------
+        dict
+            A dictionary containing:
+                - "valid_guess": bool indicating if the guess was valid (i.e., found in the dex)
+                - "won": bool indicating if the guess was correct
+                - "hints": dict containing hints for each column (if the guess was valid and incorrect), or None if the guess was correct or invalid
+            
+        """
+
+        guessed_name = guessed_name.lower() # convert the name to lowercase for safety
+
+        ############### Process the guess ###############
+        guessed_pokemon = self.dex.data[self.dex.data["name"] == guessed_name] # find the guessed pokemon in the dex
+
+        # If the Pokemon does not exist, return invalid guess response but do not increment attempts (doesn't count as a try)
         if guessed_pokemon.empty:
-            name = find_closest_string(name, self.dex["name"].values)
-            print(f"Corrected to: {name}")
-            guessed_pokemon = self.dex[self.dex["name"] == name].iloc[0]
+            pass
+            # TODO: implement fuzzy matching to find the closest name
+            return {
+                "valid_guess": False,
+                "won": False,
+                "hints": None
+            }
 
-        self.tries += 1
+        guessed_pokemon = guessed_pokemon.iloc[0] # names are unique identifiers so pick first occurrence
+        self.attempts.append(guessed_pokemon["name"]) # add the guessed pokemon to the list of attempts
 
-        if guessed_pokemon["name"] == self.pokemon["name"]:
+        ############### Generate hints for the guess ###############
+        hints = {}
+
+        # Deal with typing columns
+        target_types = []
+        for c in TYPE_COLS:
+            if c in self.dex.columns:
+                val = self.target[c]
+
+                # Decode
+                decoded_val = self.dex.conversion[c][val] if c in self.dex.conversion else val
+
+                if decoded_val != "none":
+                    target_types.append(decoded_val)
+
+        for col in self.columns:
+            guessed_value = guessed_pokemon[col]
+            target_value = self.target[col]
+
+            # Decode
+            if col in self.dex.conversion:
+                guessed_value = self.dex.conversion[col][guessed_value]
+                target_value = self.dex.conversion[col][target_value]
+            else:
+                guessed_value = guessed_value
+                target_value = target_value
+
+            guessed_isna = pd.isna(guessed_value)
+
+            # Basic hint: whether the guessed value matches the target value
+            hint = {
+                "value": guessed_value,
+                "match": False if guessed_isna else bool(guessed_value == target_value),
+                "partial": False, #for typing columns we can have a partial match
+                "direction": None
+            }
+
+            # Partial hint for typing columns
+            if not hint["match"] and col in TYPE_COLS:
+                if guessed_value != "none" and not guessed_isna and guessed_value in target_types:
+                    hint["partial"] = True
+
+            # Directional hint for numerical columns
+            if not hint["match"] and col in DIRECTIONAL_COLS:
+                if guessed_isna:
+                    hint["direction"] = None
+                elif guessed_value < target_value:
+                    hint["direction"] = "higher"
+                else:
+                    hint["direction"] = "lower"
+
+            hints[col] = hint
+
+        if guessed_pokemon["name"] == self.target["name"]:
             self.end = True
-
-        com_cols = ["type1", "type2", "evolution_stage", "fully_evolved", "color", "habitat", "generation"]
-        net_cols = ["type1", "type2", "habitat", "color", "evolution_stage", "height", "weight"]
-
-        if self.net:
-            cols = net_cols
+            return {
+                "valid_guess": True,
+                "won": True,
+                "hints": hints
+            }
         else:
-            cols = com_cols
-
-
-        if not updated_version:
-            # For each column we check if it's correct, so we can give it as a hint (old version)
-            d = {}
-            for col in cols:
-                guessed_val = guessed_pokemon[col]
-                d[col] = [guessed_val, bool(guessed_val == self.pokemon[col])   ]
-            return self.end, d
-        else:
-        # EXPERIMENTAL: check every column, but be aware of multiple typings (new version)
-            d = {}
-            for col in cols:
-                guessed_val = guessed_pokemon[col]
-                d[col] = [guessed_val, 0]
-                if col == "type1":
-                    if guessed_val == self.pokemon["type1"]:
-                        d[col][1] = 1
-                    elif guessed_val == self.pokemon["type2"]:
-                        d[col][1] = 2
-                elif col == "type2":
-                    if guessed_val == self.pokemon["type2"]:
-                        d[col][1] = 1
-                    elif guessed_val == self.pokemon["type1"]:
-                        d[col][1] = 2
-                else:
-                    if guessed_val == self.pokemon[col]:
-                        d[col][1] = 1
-        return self.end, d
-
-
-
-if __name__ == "__main__":
-    args = _init_argparse()
-    if args.testing:
-        print(args)
-    gen = args.gen #1
-    net = args.net #False
-    dex = pd.read_csv(f"data/dex_gen{gen}.csv", dtype={
-        "pokedex_number": int,
-        "generation": int,
-        "evolution_stage": int,
-        "fully_evolved": bool,
-        "height_m": float,
-        "weight_kg": float
-    })
-    updated_version = args.updated_version
-    game = Game(dex, gen=gen, net=net, updated_version=updated_version)
-    if args.testing:
-        print(f"Testing stage activated! Answer is: {game.pokemon['name']}")
-
-    while not game.end:
-        #name = input("Enter a pokemon name: ")
-        name = inquirer.text("Enter a pokemon name", autocomplete=game._completer)
-        iscorrect, hints = game.guess(name)
-
-
-        if not updated_version:
-            # pretty print each hint with colored background
-            # if the hint is correct, the background will be green
-            # if the hint is incorrect, the background will be red
-            # TODO: align the columns
-            line = ""
-            for k, v in hints.items():
-                if v[1]:
-                    # correct, so green background
-                    line += f"\033[42m{k}: {v[0]}\033[0m "
-                else:
-                    line += f"\033[41m{k}: {v[0]}\033[0m "
-
-        else:
-            # pretty print each hint with colored background
-            # if the hint is correct, the background will be green
-            # if the hint is incorrect, the background will be red
-            # TODO: align the columns
-            # EXPERIMENTAL: yellow color if type is correct but in wrong column
-            line = ""
-            for k, v in hints.items():
-                if v[1] == 1:
-                    # correct -> green background
-                    line += f"\033[42m{k}: {v[0]}\033[0m "
-                elif v[1] == 2:
-                    # semi-correct -> yellow background
-                    line += f"\033[43m{k}: {v[0]}\033[0m "
-                else:
-                    # wrong -> red background
-                    line += f"\033[41m{k}: {v[0]}\033[0m "
-        print(line)
-
-    game.game_ending()
-    print(f"You took {game.tries} tries")
+            return {
+                "valid_guess": True,
+                "won": False,
+                "hints": hints
+            }
+        
